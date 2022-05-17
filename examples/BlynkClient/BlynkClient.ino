@@ -26,7 +26,7 @@
 
 // Default heartbeat interval for GSM is 60
 // If you want override this value, uncomment and set this option:
-//#define BLYNK_HEARTBEAT 30
+// #define BLYNK_HEARTBEAT 30
 
 // Select your modem:
 #define TINY_GSM_MODEM_SIM800
@@ -34,6 +34,10 @@
 // #define TINY_GSM_MODEM_SIM868
 // #define TINY_GSM_MODEM_SIM900
 // #define TINY_GSM_MODEM_SIM7000
+// #define TINY_GSM_MODEM_SIM7000SSL
+// #define TINY_GSM_MODEM_SIM7080
+// #define TINY_GSM_MODEM_SIM5360
+// #define TINY_GSM_MODEM_SIM7600
 // #define TINY_GSM_MODEM_UBLOX
 // #define TINY_GSM_MODEM_SARAR4
 // #define TINY_GSM_MODEM_M95
@@ -54,15 +58,17 @@
 #define SerialMon Serial
 
 // Hardware Serial on Mega, Leonardo, Micro
+#ifndef __AVR_ATmega328P__
 #define SerialAT Serial1
 
 // or Software Serial on Uno, Nano
-//#include <SoftwareSerial.h>
-//SoftwareSerial SerialAT(2, 3); // RX, TX
+#else
+#include <SoftwareSerial.h>
+SoftwareSerial SerialAT(2, 3);  // RX, TX
+#endif
 
 
-// Your GPRS credentials
-// Leave empty, if missing user or pass
+// Your GPRS credentials, if any
 const char apn[]  = "YourAPN";
 const char user[] = "";
 const char pass[] = "";
@@ -81,7 +87,7 @@ void setup()
 
   // Set GSM module baud rate
   SerialAT.begin(115200);
-  delay(3000);
+  delay(6000);
 
   // Restart takes quite some time
   // To skip it, call init() instead of restart()
@@ -89,7 +95,7 @@ void setup()
   modem.restart();
 
   String modemInfo = modem.getModemInfo();
-  SerialMon.print("Modem: ");
+  SerialMon.print("Modem Info: ");
   SerialMon.println(modemInfo);
 
   // Unlock your SIM card with a PIN
