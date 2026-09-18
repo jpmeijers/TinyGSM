@@ -17,6 +17,7 @@
 #endif
 
 #define TINY_GSM_MUX_COUNT 7
+#define TINY_GSM_INVALID_MUX 255
 
 #include "TinyGsmCommon.h"
 
@@ -53,7 +54,11 @@ class GsmClient : public Client
   typedef TinyGsmFifo<uint8_t, TINY_GSM_RX_BUFFER> RxFifo;
 
 public:
-  GsmClient() {}
+  GsmClient() : at(NULL), mux(TINY_GSM_INVALID_MUX), protocol(TCP),
+    sock_available(0), prev_check(0), sock_connected(false), sock_closed(false), got_data(false) {}
+
+  GsmClient(const GsmClient&) = delete;
+  GsmClient& operator=(const GsmClient&) = delete;
 
   GsmClient(TinyGsmSaraG450& modem, uint8_t mux = 0, SocketProtocol protocol = TCP) {
     init(&modem, mux, protocol);
@@ -61,14 +66,15 @@ public:
 
   bool init(TinyGsmSaraG450* modem, uint8_t mux = 0, SocketProtocol protocol = TCP) {
     this->at = modem;
-    this->mux = mux;
+    this->mux = TINY_GSM_INVALID_MUX;
     this->protocol = protocol;
     this->sock_available = 0;
     this->prev_check = 0;
     this->sock_connected = false;
+    this->sock_closed = false;
     this->got_data = false;
 
-    this->at->sockets[mux] = this;
+    rx.clear();
 
     return true;
   }
@@ -80,14 +86,8 @@ public:
     TINY_GSM_YIELD();
     rx.clear();
 
-    uint8_t oldMux = mux;
-    sock_connected = at->modemConnect(host, port, &mux, false, timeout_s, protocol);
-    if (mux != oldMux) {
-        DBG("WARNING:  Mux number changed from", oldMux, "to", mux);
-        at->sockets[oldMux] = NULL;
-    }
-    at->sockets[mux] = this;
-    at->maintain();
+    sock_connected = at->modemConnect(host, port, &mux, false, timeout_s, protocol, this);
+    if (!sock_connected) stop();
 
     return sock_connected;
   }
@@ -111,25 +111,24 @@ public:
   }
 
   virtual void stop() {
-    TINY_GSM_YIELD();
-    // Read and dump anything remaining in the modem's internal buffer.
-    // The socket will appear open in response to connected() even after it
-    // closes until all data is read from the buffer.
-    // Doing it this way allows the external mcu to find and get all of the data
-    // that it wants from the socket even if it was closed externally.
-    rx.clear();
-    at->maintain();
-    while (sock_connected && sock_available > 0) {
-      at->modemRead(TinyGsmMin((uint16_t)rx.free(), sock_available), mux);
-      rx.clear();
-      at->maintain();
+    if (at && mux < TINY_GSM_MUX_COUNT && at->sockets[mux] == this) {
+      uint8_t owned = mux;
+      at->modemDisconnect(owned);
+      if (at->sockets[owned] == this) at->sockets[owned] = NULL;
     }
-    at->modemDisconnect(mux);
+    mux = TINY_GSM_INVALID_MUX;
+    sock_connected = false;
+    sock_available = 0;
+    got_data = false;
+    rx.clear();
   }
 
   virtual size_t write(const uint8_t *buf, size_t size) {
+    if (!at || mux >= TINY_GSM_MUX_COUNT || at->sockets[mux] != this) return 0;
     TINY_GSM_YIELD();
     at->maintain();
+    // maintain() may consume a close or PDP-loss notification.
+    if (mux >= TINY_GSM_MUX_COUNT || at->sockets[mux] != this || sock_closed) return 0;
     return at->modemSend(buf, size, mux);
   }
   
@@ -143,6 +142,7 @@ public:
   }
 
   virtual int available() {
+    if (!at || mux >= TINY_GSM_MUX_COUNT || at->sockets[mux] != this) return 0;
     DBG("> available");
     TINY_GSM_YIELD();
     if (!rx.size()) {
@@ -161,6 +161,7 @@ public:
   }
 
   virtual int read(uint8_t *buf, size_t size) {
+    if (!at || mux >= TINY_GSM_MUX_COUNT || at->sockets[mux] != this) return -1;
     TINY_GSM_YIELD();
     at->maintain();
     size_t cnt = 0;
@@ -218,13 +219,14 @@ public:
 
   String remoteIP()  __attribute__((error("Not implemented")));
 
-private:
+protected:
   TinyGsmSaraG450*   at;
   uint8_t         mux;
   SocketProtocol  protocol;
   uint16_t        sock_available;
   uint32_t        prev_check;
   bool            sock_connected;
+  bool            sock_closed; // Explicit close URC, distinct from not-yet-connected.
   bool            got_data;
   RxFifo          rx;
 };
@@ -244,14 +246,8 @@ public:
     stop();
     TINY_GSM_YIELD();
     rx.clear();
-    uint8_t oldMux = mux;
-    sock_connected = at->modemConnect(host, port, &mux, true, timeout_s, protocol);
-    if (mux != oldMux) {
-        DBG("WARNING:  Mux number changed from", oldMux, "to", mux);
-        at->sockets[oldMux] = NULL;
-    }
-    at->sockets[mux] = this;
-    at->maintain();
+    sock_connected = at->modemConnect(host, port, &mux, true, timeout_s, protocol, this);
+    if (!sock_connected) stop();
     return sock_connected;
   }
 };
@@ -278,13 +274,11 @@ public:
 
     powerOnIo();
 
-    if (!testAT()) {
+    if (!testAT(30000L)) {
       return false;
     }
 
-    // When we send multiple ATs, we get multiple OKs back, but delayed. 
-    // Make sure we catch them all and clear the buffers. Otherwise a 
-    // rogue OK will mess things up later.
+    // Allow startup indications to settle before configuring the interface.
     delay(1000);
     clearRxStreamBuffer();
 
@@ -326,7 +320,7 @@ public:
     // if the sim is ready, or it's locked but no pin has been provided, return true
     else {
       clearRxStreamBuffer();
-      return (ret == SIM_READY || ret == SIM_LOCKED);
+      return (ret == SIM_READY);
     }
   }
 
@@ -364,31 +358,53 @@ public:
   }
 
   bool testAT(unsigned long timeout_ms = 10000L) {
-    for (unsigned long start = millis(); millis() - start < timeout_ms; ) {
-      sendAT(GF(""));
-      if (waitResponse(1000) == 1) { // first response to AT takes a while. +-1 second.
-        return true;
-      }
-      delay(200);
-    }
-    return false;
+    // Give one probe its entire response budget. Repeated short probes can
+    // leave delayed OKs that are indistinguishable from the next command's OK.
+    sendAT(GF(""));
+    return waitResponse(timeout_ms) == 1;
   }
 
+  // Host-only teardown: safe even when the modem cannot answer AT commands.
+  void invalidateSockets() {
+    for (unsigned i = 0; i < TINY_GSM_MUX_COUNT; ++i) {
+      GsmClient* sock = sockets[i];
+      if (sock) {
+        sock->mux = TINY_GSM_INVALID_MUX;
+        sock->sock_connected = false;
+        sock->sock_available = 0;
+        sock->got_data = false;
+        sock->rx.clear();
+      }
+      sockets[i] = NULL;
+    }
+  }
+
+  bool needsRecovery() const { return unsynchronized; }
+  void invalidateChannel() { unsynchronized = true; invalidateSockets(); }
+  // Only call after a physical reset/power cycle, never to retry a timed-out command.
+  void resetChannel() { invalidateSockets(); unsynchronized = false; commandPending = false; idleResponse = ""; }
+
   void maintain() {
+    if (unsynchronized) return;
     clearRxStreamBuffer(); // helps to process URCs
     for (int mux = 0; mux < TINY_GSM_MUX_COUNT; mux++) {
       GsmClient* sock = sockets[mux];
       if (sock && sock->got_data) {
         sock->got_data = false;
-        size_t available = modemGetAvailable(mux);
-        sock->sock_available = available;
+        // A data URC already supplies the unread byte count. Read it directly;
+        // retain periodic USORD polling only when there is no advertised data.
+        if (!sock->sock_available) {
+          size_t available = modemGetAvailable(mux);
+          if (sockets[mux] == sock) sock->sock_available = available;
+        }
       }
     }
   }
 
   void clearRxStreamBuffer() {
-    while (stream.available()) {
-      waitResponse(15, NULL, NULL);
+    uint32_t start = millis();
+    while (stream.available() && millis() - start < 100) {
+      waitResponse(15, idleResponse, NULL, NULL, NULL);
     }
   }
 
@@ -434,7 +450,7 @@ public:
       return false;
     }
     sendAT(GF("+CFUN=16"));
-    if (waitResponse(10000L) != 1) {
+    if (waitResponse(180000L) != 1) {
       return false;
     }
     return true;
@@ -471,7 +487,10 @@ public:
       delay(1000);
       digitalWrite(TINY_GSM_PIN_POWER_ON, HIGH);
       pinMode(TINY_GSM_PIN_POWER_ON, INPUT);
-      delay(1000);
+      // G450 integration manual UBX-18046432 R09 section 1.6.1.3 requires
+      // at least 5 s after V_INT rises before any AT command. V_INT is not
+      // monitored here; wait 5 s after releasing the one-second PWR_ON pulse.
+      delay(5000);
     #else
       #error "Please define TINY_GSM_PIN_POWER_ON"
     #endif
@@ -479,7 +498,7 @@ public:
 
   bool radioOff() {
     sendAT(GF("+CFUN=0"));
-    if (waitResponse(10000L) != 1) {
+    if (waitResponse(180000L) != 1) {
       return false;
     }
     delay(3000);
@@ -504,7 +523,7 @@ public:
     if (waitResponse(GF(GSM_NL "+CCID:")) != 1) {
       return "";
     }
-    String res = stream.readStringUntil('\n');
+    String res = readTextUntil('\n');
     waitResponse();
     res.trim();
     return res;
@@ -518,7 +537,7 @@ public:
     // }
     String res = "";
     for(int i = 0; res == "" && i<3; i++) {
-      res = stream.readStringUntil('\n');
+      res = readTextUntil('\n');
       res.trim();
       if(res == "AT+CGSN") {
         res = "";
@@ -567,7 +586,7 @@ and later we get the second response confusing things
       return REG_UNKNOWN;
     }
     streamSkipUntil(','); /* Skip format (0) */
-    int status = stream.readStringUntil('\n').toInt();
+    int status = readTextUntil('\n').toInt();
     waitResponse();
     return (RegStatus)status;
   }
@@ -579,7 +598,7 @@ and later we get the second response confusing things
       return REG_UNKNOWN;
     }
     streamSkipUntil(','); /* Skip format (0) */
-    int status = stream.readStringUntil('\n').toInt();
+    int status = readTextUntil('\n').toInt();
     waitResponse();
     return (RegStatus)status;
   }
@@ -591,7 +610,7 @@ and later we get the second response confusing things
       return "";
     }
     streamSkipUntil('"'); /* Skip mode and format */
-    String res = stream.readStringUntil('"');
+    String res = readTextUntil('"');
     waitResponse();
     return res;
   }
@@ -607,7 +626,7 @@ and later we get the second response confusing things
     if (waitResponse(30000, GF(GSM_NL "+CSQ:")) != 1) {
       return 99;
     }
-    int res = stream.readStringUntil(',').toInt();
+    int res = readTextUntil(',').toInt();
     waitResponse();
     clearRxStreamBuffer();
     return res;
@@ -658,7 +677,7 @@ and later we get the second response confusing things
     if (waitResponse(360000, GF(GSM_NL "+CGATT:")) != 1) {
       return false;
     }
-    int status = stream.readStringUntil('\n').toInt();
+    int status = readTextUntil('\n').toInt();
     waitResponse();
     if(status==1) return true;
     else return false;
@@ -672,7 +691,7 @@ and later we get the second response confusing things
       return REG_UNKNOWN;
     }
     //streamSkipUntil(','); /* Skip format (0) */
-    int status = stream.readStringUntil('\n').toInt();
+    int status = readTextUntil('\n').toInt();
     waitResponse();
     return (RegStatus)status;
   }
@@ -698,127 +717,65 @@ and later we get the second response confusing things
   bool gprsConnect(const char* apn, const char* user = NULL, const char* pwd = NULL) {
     DBG("> gprsConnect()");
 
-    gprsDisconnect();
-
-    /*
-    Profile might already be active
-    */
-    {
-      clearRxStreamBuffer();
-      sendAT(GF("+UPSND=0,8")); // Check if PSD profile 0 is now active
-      int res = waitResponse(GF(",8,1"), GF(",8,0"));
-      waitResponse();  // Should return another OK
-      if (res == 1) {
-        DBG("< gprsConnect() PSD already active");
-        return true;  // It's active
-      }
-      if (res == 2) {
-        DBG("| gprsConnect() PSD not active");
-      }
-    }
-
-    // sendAT(GF("+UPSD=0"));
-    // waitResponse();
-
-    // Setting up the PSD profile/PDP context with the UPSD commands sets up an
-    // "internal" PDP context, i.e. a data connection using the internal IP
-    // stack and related AT commands for sockets.
-
-    // Packet switched data configuration
-    // AT+UPSD=<profile_id>,<param_tag>,<param_val>
-    // profile_id = 0 - PSD profile identifier, in range 0-6 (NOT PDP context)
-    // param_tag = 1: APN
-    // param_tag = 2: username
-    // param_tag = 3: password
-    // param_tag = 7: IP address Note: IP address set as "0.0.0.0" means
-    //    dynamic IP address assigned during PDP context activation
-    sendAT(GF("+UPSD=0,1,\""), apn, '"');  // Set APN for PSD profile 0
-    waitResponse();
-
-    if (user && strlen(user) > 0) {
-      sendAT(GF("+UPSD=0,2,\""), user, '"');  // Set user for PSD profile 0
-      waitResponse();
-    }
-    if (pwd && strlen(pwd) > 0) {
-      sendAT(GF("+UPSD=0,3,\""), pwd, '"');  // Set password for PSD profile 0
-      waitResponse();
-    }
-
-    sendAT(GF("+UPSD=0,7,\"0.0.0.0\"")); // Dynamic IP on PSD profile 0
-    waitResponse();
-
-    //AT+UPSDA=0,3 returns an error. Try a delay
-    delay(1000);
-
-    // Packet switched data action
-    // AT+UPSDA=<profile_id>,<action>
-    // profile_id = 0: PSD profile identifier, in range 0-6 (NOT PDP context)
-    // action = 3: activate; it activates a PDP context with the specified profile,
-    // using the current parameters
-    sendAT(GF("+UPSDA=0,3")); // Activate the PDP context associated with profile 0
-    if (waitResponse(360000L) != 1) {  // Should return ok
-      DBG("x gprsConnect() PDP context activate failed");
-      return false;
-    }
-
-    // Packet switched network-assigned data - Returns the current (dynamic)
-    // network-assigned or network-negotiated value of the specified parameter
-    // for the active PDP context associated with the specified PSD profile.
-    // AT+UPSND=<profile_id>,<param_tag>
-    // profile_id = 0: PSD profile identifier, in range 0-6 (NOT PDP context)
-    // param_tag = 8: PSD profile status: if the profile is active the return value is 1, 0 otherwise
-    sendAT(GF("+UPSND=0,8")); // Check if PSD profile 0 is now active
-    int res = waitResponse(GF(",8,1"), GF(",8,0"));
-    waitResponse();  // Should return another OK
-    if (res == 1) {
-      DBG("< gprsConnect()");
-      return true;  // It's now active
-    } else if (res == 2) {  // If it's not active yet, wait for the +UUPSDA URC
-      if (waitResponse(180000L, GF("+UUPSDA: ")) != 1) {  // 0=successful
-        DBG("x gprsConnect()");
-        return false;
-      } else {
-        // We got +UUPSDA: 
-        // Check if not 0
-        // If not 0 it's a failure
-        // +UUPSDA: 36
-        // +UUPSDA: 33
-        int result = stream.readStringUntil('\n').toInt();
-        if(result != 0) {
-          DBG("x gprsConnect()");
-          return false;
-        }
-      }
-      streamSkipUntil('\n');  // Ignore the IP address, if returned
-    } else {
-      DBG("x gprsConnect()");
-      return false;
-    }
-
-    DBG("< gprsConnect()");
-    return true;
+    if (!gprsDisconnect()) return false;
+    sendAT(GF("+UPSD=0,1,\""), apn, '"');
+    if (waitResponse() != 1) return false;
+    sendAT(GF("+UPSD=0,2,\""), user ? user : "", '"');
+    if (waitResponse() != 1) return false;
+    sendAT(GF("+UPSD=0,3,\""), pwd ? pwd : "", '"');
+    if (waitResponse() != 1) return false;
+    sendAT(GF("+UPSD=0,7,\"0.0.0.0\""));
+    if (waitResponse() != 1) return false;
+    pdpActivationResult = -1;
+    sendAT(GF("+UPSDA=0,3"));
+    if (waitResponse(180000UL) != 1) return false;
+    // G450 acknowledges first, then reports completion asynchronously with +UUPSDA.
+    uint32_t start = millis();
+    while (pdpActivationResult < 0 && !needsRecovery() && millis() - start < 180000UL)
+      waitResponse(100, NULL, NULL);
+    if (pdpActivationResult < 0) { invalidateChannel(); return false; }
+    if (pdpActivationResult != 0) return false;
+    return isGprsConnected();
   }
 
   bool gprsDisconnect() {
-    DBG("> gprsDisconnect()");
-    sendAT(GF("+UPSDA=0,4"));  // Deactivate the PDP context associated with profile 0
-    if (waitResponse() != 1) { // Wait for OK
-      DBG("< gprsDisconnect() already disconnected");
-      return true; // if we get an error we are disconnected
-    }
-    
-    if(waitResponse(30000, "+UUPSDD: 0") == 1) {
-      DBG("< gprsDisconnect() disconnected");
-      return true;
-    }
+    int active;
+    if (!getPdpActive(active)) return false;
+    invalidateSockets();
+    if (active == 0) return true;
+    sendAT(GF("+UPSDA=0,4"));
+    if (waitResponse(40000UL) != 1) return false;
 
-    // sendAT(GF("+CGATT=0"));  // detach from GPRS
-    // if (waitResponse(360000L) != 1) {
-    //   return false;
-    // }
-
-    DBG("< gprsDisconnect() error");
+    // OK accepts the operation; the profile may remain active while it finishes.
+    // Poll authoritative state instead of reissuing deactivation or changing APN.
+    // Each final query is separately bounded (guard + fields + final response).
+    const uint32_t start = millis();
+    const uint32_t budget = 40000UL;
+    DBG("PDP deactivation accepted; waiting for inactive profile");
+    while (!needsRecovery() && millis() - start < budget) {
+      if (!getPdpActive(active)) return false;
+      if (active == 0) {
+        DBG("PDP deactivation complete after ms:", millis() - start);
+        return true;
+      }
+      const uint32_t pause = millis();
+      while (!needsRecovery() && millis() - pause < 500 &&
+             millis() - start < budget) {
+        // Preserve split URCs across idle reads; never overlap AT transactions.
+        waitResponse(50, idleResponse, NULL, NULL, NULL);
+      }
+    }
+    DBG("PDP deactivation incomplete after ms:", millis() - start);
+    // A valid active reply is not loss of AT synchronization. Let the caller's
+    // existing recovery/backoff policy decide the next attempt.
     return false;
+  }
+
+  bool getPdpActive(int& active) {
+    sendAT(GF("+UPSND=0,8"));
+    if (waitResponse(GF("+UPSND: 0,8,")) != 1) return false;
+    if (!readNumber('\n', 1, active)) return false;
+    return waitResponse() == 1;
   }
 
   bool isGprsConnected() {
@@ -826,8 +783,8 @@ and later we get the second response confusing things
     if (waitResponse(GF(GSM_NL "+CGATT:")) != 1) {
       return false;
     }
-    int res = stream.readStringUntil('\n').toInt();
-    waitResponse();
+    int res = readTextUntil('\n').toInt();
+    if (waitResponse() != 1) return false;
     if (res != 1)
       return false;
  
@@ -845,7 +802,7 @@ and later we get the second response confusing things
     }
     streamSkipUntil(',');  // Skip PSD profile
     streamSkipUntil('\"'); // Skip request type
-    String res = stream.readStringUntil('\"');
+    String res = readTextUntil('\"');
     if (waitResponse() != 1) {
       return "";
     }
@@ -901,7 +858,7 @@ and later we get the second response confusing things
     if (waitResponse(30000L, GF(GSM_NL "+UULOC:")) != 1) {
       return "";
     }
-    String res = stream.readStringUntil('\n');
+    String res = readTextUntil('\n');
     waitResponse();
     res.trim();
     return res;
@@ -919,7 +876,7 @@ and later we get the second response confusing things
       return 0;
     }
 
-    int res = stream.readStringUntil(',').toInt();
+    int res = readTextUntil(',').toInt();
     int8_t percent = res*20;  // return is 0-5
     // Wait for final OK
     waitResponse();
@@ -942,28 +899,180 @@ and later we get the second response confusing things
 
 protected:
 
+  // Read before USOCL (or another socket command) overwrites the error context.
+  // u-blox AT manual R75 section 26.8: SARA-G4 supports action AT+USOER.
+  void captureSocketError(const char* phase, uint8_t mux, int response) {
+    socketError = -1;
+    DBG("Socket failure phase=", phase, "mux=", mux, "response=", response);
+    if (unsynchronized || (response != 2 && response != 3)) return;
+    sendAT(GF("+USOER"));
+    if (waitResponse(GF(GSM_NL "+USOER:")) != 1) return;
+    int error;
+    if (!readNumber('\n', 32767, error)) return;
+    if (waitResponse() == 1) socketError = error;
+    DBG("Socket error=", socketError);
+  }
+
+  static bool validIPv4(const char* address) {
+    if (!address || !*address) return false;
+    unsigned parts = 0, value = 0, digits = 0;
+    for (const char* p = address; ; ++p) {
+      if (*p >= '0' && *p <= '9') {
+        if (++digits > 3) return false;
+        value = value * 10 + (*p - '0');
+        if (value > 255) return false;
+      } else if (*p == '.' || *p == 0) {
+        if (!digits || ++parts > 4) return false;
+        if (!*p) return parts == 4;
+        digits = value = 0;
+      } else return false;
+    }
+  }
+
+  bool resolveIPv4(const char* host, String& address, uint32_t timeout) {
+    connectPhase = "dns";
+    if (!host || !*host) return false;
+    if (validIPv4(host)) { address = host; DBG("DNS literal:", address); return true; }
+    // Do not interpolate arbitrary AT syntax into a quoted hostname.
+    size_t length = 0;
+    for (const char* p = host; *p; ++p) {
+      if (++length > 253 || !((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+          (*p >= '0' && *p <= '9') || *p == '-' || *p == '.')) return false;
+    }
+    uint32_t start = millis();
+    const unsigned maxAttempts = 3;
+    for (unsigned attempt = 0; attempt < maxAttempts; ++attempt) {
+      uint32_t remaining = connectRemaining(start, timeout);
+      if (!remaining || unsynchronized) return false;
+      DBG("DNS lookup:", host, "attempt=", attempt+1);
+      sendAT(GF("+UDNSRN=0,\""), host, "\"");
+      int response = waitResponse(remaining, GF(GSM_NL "+UDNSRN:"));
+      bool failed = false;
+      if (response != 1) {
+        captureSocketError("dns", 255, response);
+        failed = response == 2 || response == 3;
+        if (!failed || unsynchronized) return false;
+      } else {
+        String result = readTextUntil('\n'); result.trim();
+        if (result == "-1") {
+          // Lookup failure is not parser corruption. Consume its terminal result
+          // before retrying; silence/garbage still requires channel recovery.
+          remaining = connectRemaining(start, timeout);
+          if (!remaining) { invalidateChannel(); return false; }
+          int terminal = waitResponse(TinyGsmMin<uint32_t>(remaining, 1000));
+          if (terminal != 1 && terminal != 2 && terminal != 3) return false;
+          failed = true;
+          DBG("DNS negative result:", host);
+        } else {
+          // G450 firmware may echo the resolution type before the address.
+          if (result.length() >= 2 && result[0] == '0' && result[1] == ',') {
+            result = result.substring(2, result.length()); result.trim();
+          }
+          if (result.length() < 3 || result[0] != '"' || result[result.length()-1] != '"') {
+            invalidateChannel(); return false;
+          }
+          address = result.substring(1, result.length()-1);
+          if (!validIPv4(address.c_str()) || address == "0.0.0.0" || address == "255.255.255.255") {
+            invalidateChannel(); return false;
+          }
+          if (waitResponse() != 1) return false;
+          DBG("DNS resolved:", host, "->", address, "elapsed_ms=", millis()-start);
+          return true;
+        }
+      }
+      if (failed) {
+        DBG("DNS lookup failed:", host, "attempt=", attempt+1);
+        remaining = connectRemaining(start, timeout);
+        if (attempt + 1 >= maxAttempts || remaining <= 1000 || unsynchronized) return false;
+        DBG("DNS retry after 1000 ms");
+        delay(1000);
+        yield();
+      }
+    }
+    return false;
+  }
+
+  static uint32_t connectRemaining(uint32_t start, uint32_t budget) {
+    uint32_t elapsed = millis() - start;
+    return elapsed < budget ? budget - elapsed : 0;
+  }
+
+  bool waitTcpEstablished(uint8_t mux, GsmClient* owner, uint32_t start, uint32_t budget) {
+    connectPhase = "connect-pending";
+    int previous = -1;
+    while (millis() - start < budget) {
+      if (unsynchronized || sockets[mux] != owner || owner->sock_closed) return false;
+      uint32_t remaining = connectRemaining(start, budget);
+      if (!remaining) break;
+      sendAT(GF("+USOCTL="), mux, ",10");
+      int response = waitResponse(TinyGsmMin<uint32_t>(remaining, 1000), GF(GSM_NL "+USOCTL:"));
+      if (response != 1) { captureSocketError("connect-state", mux, response); return false; }
+      int id, parameter, state;
+      if (!readNumber(',', 6, id) || !readNumber(',', 10, parameter) ||
+          !readNumber('\n', 10, state)) return false;
+      if (waitResponse() != 1) return false;
+      if (id != mux || parameter != 10) { invalidateChannel(); return false; }
+      if (state != previous) { DBG("TCP connect state:", state, "mux=", mux); previous = state; }
+      if (owner->sock_closed) return false;
+      if (state == 4) return millis()-start < budget; // ESTABLISHED, not merely nonzero.
+      if (state != 2 && state != 3) return false; // Only SYN_SENT/SYN_RCVD are pending.
+      if (millis()-start >= budget) break;
+      delay(TinyGsmMin<uint32_t>(250, connectRemaining(start, budget)));
+      yield();
+    }
+    DBG("TCP connect deadline expired");
+    return false;
+  }
+
   bool modemConnect(const char* host, uint16_t port, uint8_t* mux,
-                    bool ssl = false, int timeout_s = 120, SocketProtocol protocol = TCP)
+                    bool ssl = false, int timeout_s = 120, SocketProtocol protocol = TCP, GsmClient* owner = NULL)
   {
     DBG("> modemConnect");
-    uint32_t timeout_ms = ((uint32_t)timeout_s)*1000;
+    socketError = -1;
+    connectPhase = "start";
+    if (timeout_s <= 0 || unsynchronized) return false;
+    uint32_t timeout_ms = (uint32_t)(timeout_s > 120 ? 120 : timeout_s)*1000UL;
+    uint32_t connectStart = millis();
+    String resolved;
+    // Preserve TLS hostname semantics. Plain TCP/UDP resolve explicitly before
+    // allocating a socket, so a DNS failure cannot masquerade as a connect error.
+    if (!ssl && !resolveIPv4(host, resolved, timeout_ms)) return false;
+    const char* destination = ssl ? host : resolved.c_str();
+    if (millis()-connectStart >= timeout_ms) return false;
+    connectPhase = "create";
 
     sendAT(GF("+USOCR="), protocol);  // create a socket
-    if (waitResponse(GF(GSM_NL "+USOCR:")) != 1) {  // reply is +USOCR: ## of socket created
+    int createResponse = waitResponse(GF(GSM_NL "+USOCR:"));
+    if (createResponse != 1) {
+      captureSocketError("create", 255, createResponse);  // reply is +USOCR: ## of socket created
       DBG("< modemConnect socket create error");
       return false;
     }
-    *mux = stream.readStringUntil('\n').toInt();
-    waitResponse();
+    String allocated = readTextUntil('\n');
+    allocated.trim();
+    if (allocated.length() != 1 || allocated[0] < '0' || allocated[0] >= '0' + TINY_GSM_MUX_COUNT) {
+      invalidateChannel();
+      return false;
+    }
+    uint8_t id = allocated[0] - '0';
+    if (waitResponse() != 1 || !owner || sockets[id]) {
+      invalidateChannel();
+      return false;
+    }
+    *mux = id;
+    sockets[id] = owner;
+    owner->sock_closed = false;
 
     if (ssl) {
       sendAT(GF("+USOSEC="), *mux, ",1");
-      waitResponse();
+      if (waitResponse() != 1) return false;
     }
 
     // Enable NODELAY
-    sendAT(GF("+USOSO="), *mux, GF(",6,1,1"));
-    waitResponse();
+    if (protocol == TCP) {
+      sendAT(GF("+USOSO="), *mux, GF(",6,1,1"));
+      if (waitResponse() != 1) return false;
+    }
 
     // Enable KEEPALIVE, 30 sec
     //sendAT(GF("+USOSO="), *mux, GF(",6,2,30000"));
@@ -977,21 +1086,15 @@ protected:
     11:39:43.705 -> 
     11:39:43.705 -> OK
     */
-    sendAT(GF("+USOCO="), *mux, ",\"", host, "\",", port);
-    int rsp = waitResponse(timeout_ms);
-    if (rsp == 2) {
-      // Modem returned ERROR
-      modemDisconnect(*mux);
-      DBG("< modemConnect: +USOCO ERROR");
-      return false;
-    }
-    // The G450 sometimes returns with a second OK here.
-    rsp = waitResponse();
-    if (rsp == 2) {
-      // Modem returned ERROR
-      modemDisconnect(*mux);
-      DBG("< modemConnect: +USOCO ERROR");
-      return false;
+    connectPhase = "connect";
+    if (millis()-connectStart >= timeout_ms) return false;
+    DBG("TCP/UDP destination:", destination, "port=", port);
+    sendAT(GF("+USOCO="), *mux, ",\"", destination, "\",", port);
+    int rsp = waitResponse(connectRemaining(connectStart, timeout_ms));
+    if (rsp != 1) {
+      captureSocketError("connect", *mux, rsp);
+      if (protocol != TCP || socketError != 115 || unsynchronized ||
+          !waitTcpEstablished(*mux, owner, connectStart, timeout_ms)) return false;
     }
 
     /*
@@ -1000,116 +1103,140 @@ protected:
       -> CME ERROR: Operation not allowed
       Wait for socket read command to return a valid before continuing
     */
+    if (owner->sock_closed) return false;
+    connectPhase = "read-ready";
     uint32_t startMillis = millis();
-    while(millis() - startMillis < 30000) { // sockets[*mux]->_timeout wasn't long enough for AWS S3
+    while(millis() - startMillis < 30000 && millis()-connectStart < timeout_ms) { // sockets[*mux]->_timeout wasn't long enough for AWS S3
       sendAT(GF("+USORD="), *mux, ",0");
-      rsp = waitResponse();
+      rsp = waitResponse(TinyGsmMin<uint32_t>(1000, connectRemaining(connectStart, timeout_ms)), GF(GSM_NL "+USORD:"));
       if (rsp == 1) {
+        int replyMux, count;
+        if (!readNumber(',', 6, replyMux) || !readAvailableLength(count)) return false;
+        if (replyMux != *mux) { invalidateChannel(); return false; }
+        if (waitResponse() != 1) return false;
+
         // Connected and can read
+        if (owner->sock_closed || millis()-connectStart >= timeout_ms) return false;
+        connectPhase = "ready";
         DBG("< modemConnect");
         return true;
       } else {
         DBG("Read result is ERROR");
       }
+      if (needsRecovery()) return false;
       delay(200);
       yield();
     }
 
-    modemDisconnect(*mux);
+    captureSocketError("read-ready", *mux, rsp);
     DBG("< modemConnect: can't read timeout");
     return false;
   }
 
   bool modemDisconnect(uint8_t mux) {
-    DBG("> modemDisconnect");
-    TINY_GSM_YIELD();
-    if(sockets[mux]->protocol == TCP) {
-      // AT+USOCTL=x,10 only works for TCP sockets
-      if (!modemGetConnected(mux)) {
-        sockets[mux]->sock_connected = false;
-        DBG("< modemDisconnect");
-        return true;
-      }
-    }
-    bool success;
+    if (mux >= TINY_GSM_MUX_COUNT || unsynchronized) return false;
+    if (sockets[mux] && sockets[mux]->sock_closed) return true;
     sendAT(GF("+USOCL="), mux);
-    success = 1 == waitResponse();  // should return within 1s
-    if (success) {
-      sockets[mux]->sock_connected = false;
-    }
-    DBG("< modemDisconnect ", success);
-    return success;
+    int response = waitResponse(1000);
+    if (sockets[mux]) sockets[mux]->sock_connected = false;
+    if (response == 1) return true;
+    if (needsRecovery()) return false;
+    // A remote close may already have freed the ID. Confirm before losing ownership.
+    sendAT(GF("+USOCTL="), mux, ",0");
+    response = waitResponse();
+    if (response == 2 || response == 3) return true;
+    invalidateChannel();
+    return false;
   }
 
   int16_t modemSend(const void* buff, size_t len, uint8_t mux) {
+    if (mux >= TINY_GSM_MUX_COUNT || !sockets[mux] || unsynchronized || len > 1024) return 0;
+    GsmClient* owner = sockets[mux];
+    if (owner->sock_closed) return 0;
     DBG("> modemSend");
-    sendAT(GF("+USOWR="), mux, ',', len);
+    AtCommand command;
+    appendCommand(command, "AT+USOWR=", mux, ',', len, GSM_NL);
+    if (!prepareCommand()) return 0;
+    // The guard can consume a close/PDP URC after write() checked the socket.
+    // Revalidate after the guard, with no further RX processing before transmit.
+    if (sockets[mux] != owner || owner->sock_closed) {
+      DBG("Socket write skipped: socket closed or invalidated during guard");
+      return 0;
+    }
+    writeCommand(command);
     if (waitResponse(GF("@")) != 1) {
       DBG("< modemSend: Result not @");
       return 0;
     }
     // 50ms delay, see AT manual section 25.10.4
     delay(50);
-    stream.write((uint8_t*)buff, len);
+    if (stream.write((const uint8_t*)buff, len) != len) { invalidateChannel(); return 0; }
     stream.flush();
     if (waitResponse(GF(GSM_NL "+USOWR:")) != 1) {
       DBG("< modemSend: Result not +USOWR:");
       return 0;
     }
-    streamSkipUntil(','); // Skip mux
-    int sent = stream.readStringUntil('\n').toInt();
-    waitResponse();  // sends back OK after the confirmation of number sent
+    int replyMux, sent;
+    if (!readNumber(',', 6, replyMux) || !readNumber('\n', len, sent)) return 0;
+    if (waitResponse() != 1 || replyMux != mux || sent < 0 || (size_t)sent > len) {
+      invalidateChannel();
+      return 0;
+    }
     DBG("< modemSend");
     return sent;
   }
 
   size_t modemRead(size_t size, uint8_t mux) {
-    DBG("> modemRead");
-    uint32_t startMillis = millis();
-    // delay(20);
+    if (mux >= TINY_GSM_MUX_COUNT || !sockets[mux] || unsynchronized) return 0;
+    GsmClient* sock = sockets[mux];
+    size = TinyGsmMin(size, (size_t)sock->rx.free());
     sendAT(GF("+USORD="), mux, ',', size);
-    if (waitResponse(GF(GSM_NL "+USORD:")) != 1) {
-      // Might end in an error because the socket is closed
-      sockets[mux]->sock_connected = modemGetConnected(mux);
-      DBG("< modemRead: not +USORD:");
+    if (waitResponse(GF(GSM_NL "+USORD:")) != 1) return 0;
+    int replyMux, len;
+    if (!readNumber(',', 6, replyMux) || !readNumber(',', size, len)) return 0;
+    if (replyMux != mux || len < 0 || (size_t)len > size || !expectByte('"')) {
+      invalidateChannel();
       return 0;
     }
-    streamSkipUntil(','); // Skip mux
-    size_t len = stream.readStringUntil(',').toInt();
-    streamSkipUntil('\"');
-
-    for (size_t i=0; i<len; i++) {
-      while (!stream.available() && (millis() - startMillis < sockets[mux]->_timeout)) { 
-        delay(20);
-      }
-      char c = stream.read();
-      sockets[mux]->rx.put(c);
+    uint32_t start = millis();
+    for (int i = 0; i < len; ++i) {
+      while (!stream.available() && millis() - start < sock->_timeout) TINY_GSM_YIELD();
+      int c = readStreamByte();
+      if (c < 0 || millis() - start >= sock->_timeout) { invalidateChannel(); return 0; }
+      sock->rx.put((uint8_t)c);
     }
-    // Shouldn't we read until we get the \"? But that char can exist in the actual data, so we need to use the length.
-    streamSkipUntil('\"');
-    waitResponse(); // +USORD: 0,48,"<data>"\r\n is followed by OK. Process this OK.
-    sockets[mux]->sock_available = modemGetAvailable(mux); // Check how much data is left in the modem's buffer to read.
-    DBG("< modemRead: ### READ:", len, "from", mux);
+    if (!expectByte('"')) { invalidateChannel(); return 0; }
+    // Account for this read before parsing its final result. A UUSORD between
+    // the data and OK describes the bytes still buffered after this read and
+    // must replace this estimate, not have the old read length subtracted again.
+    sock->sock_available = sock->sock_available > len ? sock->sock_available - len : 0;
+    if (waitResponse() != 1) { invalidateChannel(); return 0; }
     return len;
   }
 
   size_t modemGetAvailable(uint8_t mux) {
+    if (mux >= TINY_GSM_MUX_COUNT || !sockets[mux] || unsynchronized) return 0;
     DBG("> modemAvailable");
-    // Delay 20ms before sending command, but check for URC's
-    // waitResponse(20);
-
-    sendAT(GF("+USORD="), mux, ",0");
+    // Data can arrive during the pre-command guard. Its URC already answers
+    // this question; do not send a redundant query straight after that URC.
+    AtCommand query;
+    appendCommand(query, "AT+USORD=", mux, ",0", GSM_NL);
+    if (!prepareCommand() || !sockets[mux]) return 0;
+    if (sockets[mux]->sock_available) return sockets[mux]->sock_available;
+    if (sockets[mux]->sock_closed) return 0;
+    writeCommand(query);
     size_t result = 0;
     uint8_t res = waitResponse(GF(GSM_NL "+USORD:"));
     if (res == 1) {
-      streamSkipUntil(','); // Skip mux
-      result = stream.readStringUntil('\n').toInt();
-      if (result) DBG("### DATA AVAILABLE:", result, "on", mux);
-      waitResponse();
+      int replyMux, count;
+      if (!readNumber(',', 6, replyMux) || !readAvailableLength(count)) return 0;
+      if (replyMux != mux) { invalidateChannel(); return 0; }
+      if (waitResponse() != 1) return 0;
+      result = count;
     } else if(res == 2) {
       // ERROR means socket is disconnected.
       // modemDisconnect(mux);
-      sockets[mux]->sock_connected = false; // disconnect to prevent infinite loops
+      if (sockets[mux]) sockets[mux]->sock_connected = false; // May already be invalidated by a PDP URC.
       DBG("< modemAvailable: modemGetAvailable ERROR");
       return 0;
     } else {
@@ -1118,10 +1245,12 @@ protected:
       return 0;
     }
 
-    // If there is 0 bytes to read, check if the socket is still connected.
-    if (!result && sockets[mux]->sock_connected) {
-      sockets[mux]->sock_connected = modemGetConnected(mux);
-    }
+    // Close URCs and explicit USORD errors update connection state. Avoid an
+    // additional USOCTL query for every empty poll: incoming data can arrive
+    // while that query is outstanding. Preserve a URC received after the reply.
+    if (!sockets[mux] || unsynchronized) return 0;
+    if (sockets[mux]->got_data && sockets[mux]->sock_available > result)
+      result = sockets[mux]->sock_available;
 
     DBG("< modemAvailable", result);
     return result;
@@ -1129,6 +1258,7 @@ protected:
 
   bool modemGetConnected(uint8_t mux) {
     // TODO: Only do this for TCP sockets, as +USOCTL=mux,10 only works for TCP
+    if (mux >= TINY_GSM_MUX_COUNT || !sockets[mux] || unsynchronized) return false;
     DBG("> modemGetConnected");
 
     if(sockets[mux]->protocol == TCP) {
@@ -1140,13 +1270,13 @@ protected:
       }
       else if (res == 2) {
         // ERROR - means socket is not connected
-        stream.readStringUntil('\n'); // read the rest of the error string to purge the buffer
+        readTextUntil('\n'); // read the rest of the error string to purge the buffer
         DBG("< modemGetConnected: ERROR - socket not connected");
         return false;
       }
       else if (res == 3) {
         // +CME ERROR: Operation not allowed - means socket is not connected
-        stream.readStringUntil('\n'); // read the rest of the error string to purge the buffer
+        readTextUntil('\n'); // read the rest of the error string to purge the buffer
         DBG("< modemGetConnected: +CME ERROR: - socket not connected");
         return false;
       }
@@ -1158,7 +1288,7 @@ protected:
 
       streamSkipUntil(','); // Skip mux
       streamSkipUntil(','); // Skip type
-      int result = stream.readStringUntil('\n').toInt();
+      int result = readTextUntil('\n').toInt();
       // 0: the socket is in INACTIVE status (it corresponds to CLOSED status
       // defined in RFC793 "TCP Protocol Specification" [112])
       // 1: the socket is in LISTEN status
@@ -1188,34 +1318,149 @@ public:
    Utilities
    */
 
-  template<typename T>
-  void streamWrite(T last) {
-    stream.print(last);
-    delay(sizeof(last)); // delay 1ms per char sent out to be safe
-  }
- 
+  // Build the complete command before touching UART. Fragment delays widened
+  // the window in which a modem URC could collide with a partially sent command.
+  class AtCommand : public Print {
+   public:
+    using Print::write;
+    uint8_t bytes[512];
+    size_t length = 0;
+    bool overflow = false;
+    size_t write(uint8_t c) override {
+      if (length == sizeof(bytes)) { overflow = true; return 0; }
+      bytes[length++] = c;
+      return 1;
+    }
+  };
+
+  template<typename T> void appendCommand(AtCommand& out, T last) { out.print(last); }
   template<typename T, typename... Args>
-  void streamWrite(T head, Args... tail) {
-    stream.print(head);
-    delay(sizeof(head)); // delay 1ms per char sent out to be safe
-    streamWrite(tail...);
+  void appendCommand(AtCommand& out, T head, Args... tail) {
+    out.print(head); appendCommand(out, tail...);
   }
- 
+
+  int readStreamByte() {
+    int c = stream.read();
+    if (c >= 0) lastRxActivity = millis();
+    return c;
+  }
+
+  bool prepareCommand() {
+    if (unsynchronized) return false;
+    if (commandPending) { invalidateChannel(); return false; }
+    // Give buffered URCs time to arrive and require 25ms of actual receive quiet.
+    // Preserve incomplete URC prefixes across idle polls; never transmit into a
+    // truncated notification or let continuous unsolicited traffic wait forever.
+    // The 500ms idle retry window also bounds parsing an incomplete URC field.
+    uint32_t start = millis();
+    commandGuardActive = true;
+    commandGuardStart = start;
+    do {
+      waitResponse(25, idleResponse, NULL, NULL, NULL);
+      if (unsynchronized) { commandGuardActive = false; return false; }
+      if (!stream.available() && !idleResponse.length() && millis()-lastRxActivity >= 25) {
+        commandGuardActive = false;
+        return true;
+      }
+    } while (millis()-start < 500);
+    commandGuardActive = false;
+    DBG("AT command guard failed: receive stream not quiet/complete");
+    invalidateChannel();
+    return false;
+  }
+
   template<typename... Args>
   void sendAT(Args... cmd) {
-    streamWrite("AT", cmd..., GSM_NL);
-    stream.flush(); // flush does not seem to work on SAMD boards
-    TINY_GSM_YIELD();
-    /* DBG("### AT:", cmd...); */
+    if (unsynchronized) return;
+    AtCommand out;
+    appendCommand(out, "AT", cmd..., GSM_NL);
+    if (out.overflow) { invalidateChannel(); return; }
+    if (!prepareCommand()) return;
+    writeCommand(out);
   }
- 
+
+  void writeCommand(const AtCommand& out) {
+    if (unsynchronized) return;
+    if (out.overflow || commandPending) { invalidateChannel(); return; }
+    commandPending = true;
+    if (stream.write(out.bytes, out.length) != out.length) { invalidateChannel(); return; }
+    stream.flush();
+    TINY_GSM_YIELD();
+  }
+
+  uint32_t readBudget(uint32_t timeout) const {
+    if (!commandGuardActive) return timeout;
+    uint32_t elapsed = millis() - commandGuardStart;
+    if (elapsed >= 500) return 0;
+    return TinyGsmMin(timeout, (uint32_t)(500-elapsed));
+  }
+
+  String readTextUntil(char delimiter) {
+    String result;
+    uint32_t start = millis();
+    uint32_t budget = readBudget(1000);
+    while (millis() - start < budget && result.length() < 1024) {
+      int c = readStreamByte();
+      if (c < 0) { TINY_GSM_YIELD(); continue; }
+      if (c == delimiter) return result;
+      result += (char)c;
+    }
+    invalidateChannel();
+    return "";
+  }
+
+  bool expectByte(char expected) {
+    uint32_t start = millis();
+    while (!stream.available() && millis() - start < 1000) TINY_GSM_YIELD();
+    if (readStreamByte() == expected) return true;
+    invalidateChannel();
+    return false;
+  }
+
+  bool readAvailableLength(int& value) {
+    String field = readTextUntil('\n');
+    field.trim();
+    char* end;
+    long parsed = strtol(field.c_str(), &end, 10);
+    // G450 also returns the read-form zero-byte data field: +USORD: id,count,"".
+    if (end == field.c_str() || parsed < 0 || parsed > 65535 ||
+        (*end && strcmp(end, ",\"\"") != 0)) {
+      invalidateChannel();
+      return false;
+    }
+    value = parsed;
+    return true;
+  }
+
+  bool readNumber(char delimiter, int maximum, int& value) {
+    uint32_t start = millis();
+    uint32_t budget = readBudget(1000);
+    value = 0;
+    bool digit = false, trailing = false;
+    unsigned count = 0;
+    while (millis() - start < budget && count < 16) {
+      int c = readStreamByte();
+      if (c < 0) { TINY_GSM_YIELD(); continue; }
+      ++count;
+      if (c == delimiter && digit) return true;
+      if (c == ' ' || c == '\r') { if (digit) trailing = true; continue; }
+      if (c < '0' || c > '9' || trailing) break;
+      digit = true;
+      value = value * 10 + c - '0';
+      if (value > maximum) break;
+    }
+    invalidateChannel();
+    return false;
+  }
+
   bool streamSkipUntil(const char c, const unsigned long timeout_ms = 1000L) {
     unsigned long startMillis = millis();
-    while (millis() - startMillis < timeout_ms) {
-      while (millis() - startMillis < timeout_ms && !stream.available()) {
+    uint32_t budget = readBudget(timeout_ms);
+    while (millis() - startMillis < budget) {
+      while (millis() - startMillis < budget && !stream.available()) {
         TINY_GSM_YIELD();
       }
-      if (stream.read() == c) {
+      if (readStreamByte() == c) {
         return true;
       }
     }
@@ -1233,17 +1478,19 @@ public:
     String r4s(r4); r4s.trim();
     String r5s(r5); r5s.trim();
     DBG("### ..:", r1s, ",", r2s, ",", r3s, ",", r4s, ",", r5s);*/
+    if (unsynchronized) return 0;
     data.reserve(64);
     int index = 0;
     unsigned long startMillis = millis();
     do {
       yield();
       TINY_GSM_YIELD();
-      while (stream.available() > 0) {
+      while (stream.available() > 0 && millis() - startMillis < timeout_ms) {
         yield();
         TINY_GSM_YIELD();
-        int a = stream.read();
+        int a = readStreamByte();
         if (a <= 0) continue; // Skip 0x00 bytes, just in case
+        if (data.length() >= 1024) { invalidateChannel(); goto finish; }
         data += (char)a;
         if (r1 && data.endsWith(r1)) {
           index = 1;
@@ -1264,33 +1511,62 @@ public:
           index = 5;
           goto finish;
         } else if (data.endsWith(GF("+UUSORD:"))) {
-          int mux = stream.readStringUntil(',').toInt();
-          int len = stream.readStringUntil('\n').toInt();
+          int mux, len;
+          if (!readNumber(',', 6, mux) || !readNumber('\n', 65535, len)) goto finish;
           if (mux >= 0 && mux < TINY_GSM_MUX_COUNT && sockets[mux]) {
             sockets[mux]->got_data = true;
             sockets[mux]->sock_available = len;
           }
           data = "";
+          stream.flush(); // Finish buffered tracing before interleaved diagnostics.
           DBG("### URC Data Received:", len, "on", mux);
+        } else if (data.endsWith(GF("+UUPSDA:"))) {
+          String result = readTextUntil('\n');
+          char* end;
+          long value = strtol(result.c_str(), &end, 10);
+          if (end == result.c_str() || value < 0 || value > 65535 ||
+              (*end && *end != ',' && *end != '\r')) {
+            invalidateChannel();
+            goto finish;
+          }
+          pdpActivationResult = value;
+          data = "";
+        } else if (data.endsWith(GF("+UUPSDD:"))) {
+          streamSkipUntil('\n');
+          invalidateSockets();
+          data = "";
         } else if (data.endsWith(GF("+UUSOCL:"))) {
-          int mux = stream.readStringUntil('\n').toInt();
+          int mux;
+          if (!readNumber('\n', 6, mux)) goto finish;
           if (mux >= 0 && mux < TINY_GSM_MUX_COUNT && sockets[mux]) {
             sockets[mux]->sock_connected = false;
+            sockets[mux]->sock_closed = true;
           }
           data = "";
+          stream.flush();
           DBG("### URC Sock Closed: ", mux);
         }
       }
     } while (millis() - startMillis < timeout_ms);
 finish:
+    // A trace stream may batch RX bytes; finish its record before diagnostics or
+    // the next transaction. On an ordinary UART, TX was already flushed by sendAT.
+    stream.flush();
+    if (index && (data.endsWith(GFP(GSM_OK)) || data.endsWith(GFP(GSM_ERROR)) || index == 3)) commandPending = false;
+    bool pendingTimeout = !index && commandPending;
+    if (pendingTimeout) invalidateChannel();
     if (!index) {
-      data.trim();
-      if (data.length()) {
-        DBG("### Unhandled:", data);
+      bool idlePoll = !commandPending && !r1 && !r2 && !r3 && !r4 && !r5;
+      if (idlePoll) {
+        // Keep a fragment until its newline arrives on a later idle poll. Empty
+        // lines and complete unknown URCs may be discarded, partial ones may not.
+        if (data.endsWith("\n")) data = "";
       } else {
-        DBG("### waitResponse timeout");
+        data.trim();
+        if (data.length()) DBG("### Unhandled:", data);
+        else if (pendingTimeout) DBG("### pending AT command timeout; channel invalidated");
+        data = "";
       }
-      data = "";
     }
     //data.replace(GSM_NL, "/");
     //DBG('<', index, '>', data);
@@ -1313,9 +1589,20 @@ finish:
   }
 
 public:
+  int lastSocketError() const { return socketError; }
+  const char* lastConnectPhase() const { return connectPhase; }
   Stream&       stream;
 
 protected:
+  const char* connectPhase = "idle";
+  int socketError = -1;
+  int pdpActivationResult = -1;
+  bool unsynchronized = false;
+  bool commandPending = false;
+  uint32_t lastRxActivity = 0;
+  uint32_t commandGuardStart = 0;
+  bool commandGuardActive = false;
+  String idleResponse;
   GsmClient*    sockets[TINY_GSM_MUX_COUNT];
 };
 
