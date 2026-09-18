@@ -127,6 +127,8 @@ public:
     if (!at || mux >= TINY_GSM_MUX_COUNT || at->sockets[mux] != this) return 0;
     TINY_GSM_YIELD();
     at->maintain();
+    // maintain() may consume a close or PDP-loss notification.
+    if (mux >= TINY_GSM_MUX_COUNT || at->sockets[mux] != this || sock_closed) return 0;
     return at->modemSend(buf, size, mux);
   }
   
@@ -938,7 +940,8 @@ protected:
           (*p >= '0' && *p <= '9') || *p == '-' || *p == '.')) return false;
     }
     uint32_t start = millis();
-    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+    const unsigned maxAttempts = 3;
+    for (unsigned attempt = 0; attempt < maxAttempts; ++attempt) {
       uint32_t remaining = connectRemaining(start, timeout);
       if (!remaining || unsynchronized) return false;
       DBG("DNS lookup:", host, "attempt=", attempt+1);
@@ -980,7 +983,7 @@ protected:
       if (failed) {
         DBG("DNS lookup failed:", host, "attempt=", attempt+1);
         remaining = connectRemaining(start, timeout);
-        if (attempt || remaining <= 1000 || unsynchronized) return false;
+        if (attempt + 1 >= maxAttempts || remaining <= 1000 || unsynchronized) return false;
         DBG("DNS retry after 1000 ms");
         delay(1000);
         yield();
@@ -1148,8 +1151,19 @@ protected:
 
   int16_t modemSend(const void* buff, size_t len, uint8_t mux) {
     if (mux >= TINY_GSM_MUX_COUNT || !sockets[mux] || unsynchronized || len > 1024) return 0;
+    GsmClient* owner = sockets[mux];
+    if (owner->sock_closed) return 0;
     DBG("> modemSend");
-    sendAT(GF("+USOWR="), mux, ',', len);
+    AtCommand command;
+    appendCommand(command, "AT+USOWR=", mux, ',', len, GSM_NL);
+    if (!prepareCommand()) return 0;
+    // The guard can consume a close/PDP URC after write() checked the socket.
+    // Revalidate after the guard, with no further RX processing before transmit.
+    if (sockets[mux] != owner || owner->sock_closed) {
+      DBG("Socket write skipped: socket closed or invalidated during guard");
+      return 0;
+    }
+    writeCommand(command);
     if (waitResponse(GF("@")) != 1) {
       DBG("< modemSend: Result not @");
       return 0;
