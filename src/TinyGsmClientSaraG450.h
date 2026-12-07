@@ -482,14 +482,15 @@ public:
 
   void powerOnIo() {
     #if defined(TINY_GSM_PIN_POWER_ON)
-      pinMode(TINY_GSM_PIN_POWER_ON, OUTPUT);
+      // UBX-18006165 table 15: assert PWR_ON low for at least two seconds.
+      // Release the internally pulled-up input without driving it high.
       digitalWrite(TINY_GSM_PIN_POWER_ON, LOW);
-      delay(1000);
-      digitalWrite(TINY_GSM_PIN_POWER_ON, HIGH);
+      pinMode(TINY_GSM_PIN_POWER_ON, OUTPUT);
+      delay(2500);
       pinMode(TINY_GSM_PIN_POWER_ON, INPUT);
       // G450 integration manual UBX-18046432 R09 section 1.6.1.3 requires
       // at least 5 s after V_INT rises before any AT command. V_INT is not
-      // monitored here; wait 5 s after releasing the one-second PWR_ON pulse.
+      // monitored here; wait 5 s after releasing PWR_ON.
       delay(5000);
     #else
       #error "Please define TINY_GSM_PIN_POWER_ON"
