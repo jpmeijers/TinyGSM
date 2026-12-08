@@ -255,8 +255,9 @@ public:
 
 public:
 
-  TinyGsmSaraG450(Stream& stream)
-    : stream(stream)
+  // fallbackHost must outlive the modem (normally a string literal).
+  TinyGsmSaraG450(Stream& stream, const char* fallbackHost = NULL, uint16_t fallbackPort = 0)
+    : stream(stream), fallbackHost(fallbackHost), fallbackPort(fallbackPort)
   {
     memset(sockets, 0, sizeof(sockets));
   }
@@ -1031,13 +1032,36 @@ protected:
     DBG("> modemConnect");
     socketError = -1;
     connectPhase = "start";
+    usedDnsFallback = false;
     if (timeout_s <= 0 || unsynchronized) return false;
     uint32_t timeout_ms = (uint32_t)(timeout_s > 120 ? 120 : timeout_s)*1000UL;
     uint32_t connectStart = millis();
     String resolved;
     // Preserve TLS hostname semantics. Plain TCP/UDP resolve explicitly before
     // allocating a socket, so a DNS failure cannot masquerade as a connect error.
-    if (!ssl && !resolveIPv4(host, resolved, timeout_ms)) return false;
+    const bool cacheEndpoint = !ssl && protocol == TCP && fallbackHost && host &&
+                               port == fallbackPort && strcmp(host, fallbackHost) == 0 &&
+                               !validIPv4(host);
+    if (!ssl && !resolveIPv4(host, resolved, timeout_ms)) {
+      if (!cacheEndpoint || unsynchronized || !cachedAddress[0]) return false;
+      // A cached IP only helps with DNS. Check registration and PDP first.
+      const uint32_t maxAge = 30UL * 60 * 1000;
+      if (uint32_t(millis() - cachedAt) >= maxAge) {
+        cachedAddress[0] = 0;
+        return false;
+      }
+      int active = 0;
+      if (!connectRemaining(connectStart, timeout_ms) || !isNetworkGprsConnected() ||
+          unsynchronized || !connectRemaining(connectStart, timeout_ms) ||
+          !getPdpActive(active) || active != 1 || uint32_t(millis() - cachedAt) >= maxAge)
+        return false;
+      resolved = cachedAddress;
+      usedDnsFallback = true;
+      socketError = -1;
+    }
+    // Restore the entry only after the socket becomes usable. Failed connects
+    // discard the address, and successful fallbacks never renew its age.
+    if (cacheEndpoint) cachedAddress[0] = 0;
     const char* destination = ssl ? host : resolved.c_str();
     if (millis()-connectStart >= timeout_ms) return false;
     connectPhase = "create";
@@ -1118,6 +1142,11 @@ protected:
 
         // Connected and can read
         if (owner->sock_closed || millis()-connectStart >= timeout_ms) return false;
+        if (cacheEndpoint) {
+          // resolveIPv4 validated at most 15 dotted-decimal characters.
+          strcpy(cachedAddress, resolved.c_str());
+          if (!usedDnsFallback) cachedAt = millis();
+        }
         connectPhase = "ready";
         DBG("< modemConnect");
         return true;
@@ -1590,11 +1619,17 @@ finish:
   }
 
 public:
+  bool lastConnectUsedDnsFallback() const { return usedDnsFallback; }
   int lastSocketError() const { return socketError; }
   const char* lastConnectPhase() const { return connectPhase; }
   Stream&       stream;
 
 protected:
+  bool usedDnsFallback = false;
+  const char* const fallbackHost;
+  const uint16_t fallbackPort;
+  char cachedAddress[16] = {};
+  uint32_t cachedAt = 0;
   const char* connectPhase = "idle";
   int socketError = -1;
   int pdpActivationResult = -1;
