@@ -256,9 +256,12 @@ public:
 public:
 
   // fallbackHost must outlive the modem (normally a string literal).
-  TinyGsmSaraG450(Stream& stream, const char* fallbackHost = NULL, uint16_t fallbackPort = 0)
+  TinyGsmSaraG450(Stream& stream, const char* fallbackHost = NULL, uint16_t fallbackPort = 0,
+                  const char* initialAddress = NULL)
     : stream(stream), fallbackHost(fallbackHost), fallbackPort(fallbackPort)
   {
+    if (validIPv4(initialAddress) && strcmp(initialAddress, "0.0.0.0") &&
+        strcmp(initialAddress, "255.255.255.255")) strcpy(cachedAddress, initialAddress);
     memset(sockets, 0, sizeof(sockets));
   }
 
@@ -1045,23 +1048,18 @@ protected:
     if (!ssl && !resolveIPv4(host, resolved, timeout_ms)) {
       if (!cacheEndpoint || unsynchronized || !cachedAddress[0]) return false;
       // A cached IP only helps with DNS. Check registration and PDP first.
-      const uint32_t maxAge = 30UL * 60 * 1000;
-      if (uint32_t(millis() - cachedAt) >= maxAge) {
-        cachedAddress[0] = 0;
-        return false;
-      }
       int active = 0;
       if (!connectRemaining(connectStart, timeout_ms) || !isNetworkGprsConnected() ||
           unsynchronized || !connectRemaining(connectStart, timeout_ms) ||
-          !getPdpActive(active) || active != 1 || uint32_t(millis() - cachedAt) >= maxAge)
+          !getPdpActive(active) || active != 1)
         return false;
       resolved = cachedAddress;
       usedDnsFallback = true;
       socketError = -1;
+    } else if (cacheEndpoint) {
+      // Remember a valid DNS answer even if this TCP attempt subsequently fails.
+      strcpy(cachedAddress, resolved.c_str());
     }
-    // Restore the entry only after the socket becomes usable. Failed connects
-    // discard the address, and successful fallbacks never renew its age.
-    if (cacheEndpoint) cachedAddress[0] = 0;
     const char* destination = ssl ? host : resolved.c_str();
     if (millis()-connectStart >= timeout_ms) return false;
     connectPhase = "create";
@@ -1142,11 +1140,6 @@ protected:
 
         // Connected and can read
         if (owner->sock_closed || millis()-connectStart >= timeout_ms) return false;
-        if (cacheEndpoint) {
-          // resolveIPv4 validated at most 15 dotted-decimal characters.
-          strcpy(cachedAddress, resolved.c_str());
-          if (!usedDnsFallback) cachedAt = millis();
-        }
         connectPhase = "ready";
         DBG("< modemConnect");
         return true;
@@ -1629,7 +1622,6 @@ protected:
   const char* const fallbackHost;
   const uint16_t fallbackPort;
   char cachedAddress[16] = {};
-  uint32_t cachedAt = 0;
   const char* connectPhase = "idle";
   int socketError = -1;
   int pdpActivationResult = -1;
