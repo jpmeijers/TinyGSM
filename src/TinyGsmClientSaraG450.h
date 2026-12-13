@@ -386,7 +386,7 @@ public:
   bool needsRecovery() const { return unsynchronized; }
   void invalidateChannel() { unsynchronized = true; invalidateSockets(); }
   // Only call after a physical reset/power cycle, never to retry a timed-out command.
-  void resetChannel() { invalidateSockets(); unsynchronized = false; commandPending = false; idleResponse = ""; }
+  void resetChannel() { registrationReady = false; invalidateSockets(); unsynchronized = false; commandPending = false; idleResponse = ""; }
 
   void maintain() {
     if (unsynchronized) return;
@@ -574,50 +574,41 @@ public:
     return SIM_ERROR;
   }
 
-  RegStatus getGsmRegistrationStatus() {
+  bool takeRegistrationReady() {
     clearRxStreamBuffer();
+    bool ready = registrationReady;
+    registrationReady = false;
+    return ready;
+  }
+
+  RegStatus getGsmRegistrationStatus() {
+    gsmStatus = REG_UNKNOWN;
     sendAT(GF("+CREG?"));
-    /* Saw that creg can take 3 seconds to return
-13:45:02.030 -> AT+CREG?
-13:45:03.025 -> [13483] ### waitResponse timeout
-13:45:04.022 -> AT+CREG?
-13:45:04.055 -> 
-13:45:04.055 -> +CREG: 0,0
-13:45:04.055 -> 
-13:45:04.055 -> OK
-and later we get the second response confusing things
-    */
-    if (waitResponse(5000, GF(GSM_NL "+CREG:")) != 1) {
-      return REG_UNKNOWN;
-    }
-    streamSkipUntil(','); /* Skip format (0) */
-    int status = readTextUntil('\n').toInt();
-    waitResponse();
-    return (RegStatus)status;
+    return waitResponse(5000UL) == 1 ? gsmStatus : REG_UNKNOWN;
   }
 
   RegStatus getGprsRegistrationStatus() {
-    clearRxStreamBuffer();
+    packetStatus = REG_UNKNOWN;
     sendAT(GF("+CGREG?"));
-    if (waitResponse(GF(GSM_NL "+CGREG:")) != 1) {
-      return REG_UNKNOWN;
-    }
-    streamSkipUntil(','); /* Skip format (0) */
-    int status = readTextUntil('\n').toInt();
-    waitResponse();
-    return (RegStatus)status;
+    return waitResponse(5000UL) == 1 ? packetStatus : REG_UNKNOWN;
   }
 
-  String getOperator() {
+  String getOperator(bool includeMode = false) {
     clearRxStreamBuffer();
     sendAT(GF("+COPS?"));
     if (waitResponse(GF(GSM_NL "+COPS:")) != 1) {
       return "";
     }
-    streamSkipUntil('"'); /* Skip mode and format */
-    String res = readTextUntil('"');
-    waitResponse();
-    return res;
+    String operatorFields = readTextUntil('\n');
+    operatorFields.trim();
+    if (waitResponse() != 1) return "";
+    if (includeMode) return operatorFields;
+    const char* fields = operatorFields.c_str();
+    const char* begin = strchr(fields, '"');
+    const char* end = begin ? strchr(begin + 1, '"') : NULL;
+    if (!end) return "";
+    return operatorFields.substring(begin + 1 - fields, end - fields);
+
   }
 
   /*
@@ -625,14 +616,16 @@ and later we get the second response confusing things
    */
 
   // Get signal strenght. Saw this command taking 11 seconds to return.
-  int16_t getSignalQuality() {
+  int16_t getSignalQuality(int* quality = NULL) {
     clearRxStreamBuffer();
     sendAT(GF("+CSQ"));
     if (waitResponse(30000, GF(GSM_NL "+CSQ:")) != 1) {
       return 99;
     }
     int res = readTextUntil(',').toInt();
-    waitResponse();
+    int ber = readTextUntil('\n').toInt();
+    if (quality) *quality = ber;
+    if (waitResponse() != 1) return 99;
     clearRxStreamBuffer();
     return res;
   }
@@ -1533,6 +1526,21 @@ public:
         } else if (r5 && data.endsWith(r5)) {
           index = 5;
           goto finish;
+        } else if (data.endsWith(GF(GSM_NL "+CGREG:")) || data.endsWith(GF(GSM_NL "+CREG:"))) {
+          bool packet = data.endsWith(GF("+CGREG:"));
+          String line = readTextUntil('\n');
+          line.trim();
+          const char* field = line.c_str();
+          const char* comma = strchr(field, ',');
+          // Mode 1 query replies contain mode,status. Notifications contain status alone.
+          if (comma) field = comma + 1;
+          while (*field == ' ') ++field;
+          if (*field >= '0' && *field <= '5' && !field[1]) {
+            RegStatus status = static_cast<RegStatus>(*field - '0');
+            (packet ? packetStatus : gsmStatus) = status;
+            if (!comma && (status == REG_OK_HOME || status == REG_OK_ROAMING)) registrationReady = true;
+          }
+          data = "";
         } else if (data.endsWith(GF("+UUSORD:"))) {
           int mux, len;
           if (!readNumber(',', 6, mux) || !readNumber('\n', 65535, len)) goto finish;
@@ -1630,6 +1638,8 @@ protected:
   uint32_t lastRxActivity = 0;
   uint32_t commandGuardStart = 0;
   bool commandGuardActive = false;
+  RegStatus gsmStatus = REG_UNKNOWN, packetStatus = REG_UNKNOWN;
+  bool registrationReady = false;
   String idleResponse;
   GsmClient*    sockets[TINY_GSM_MUX_COUNT];
 };
