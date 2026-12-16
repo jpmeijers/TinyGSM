@@ -298,11 +298,7 @@ public:
     // delay(200);
     clearRxStreamBuffer();
 
-#ifdef TINY_GSM_DEBUG
-    sendAT(GF("+CMEE=2"));  // turn on verbose error codes
-#else
-    sendAT(GF("+CMEE=0"));  // turn off error codes
-#endif
+    sendAT(GF("+CMEE=2")); // Preserve extended errors in normal builds too.
     if(waitResponse() != 1) {
       return false;
     }
@@ -669,16 +665,19 @@ public:
    * GPRS functions
    */
 
+  bool cellularFailure(const char* operation) {
+    if (unsynchronized || !traceEnabled || !traceEnabled()) return false;
+    traceLine("CEER after", operation);
+    sendAT(GF("+CEER"));
+    waitResponse(2000UL); // Capture the complete report before unrelated commands.
+    return false;
+  }
+
   bool gprsAttach() {
     clearRxStreamBuffer();
     sendAT(GF("+CGATT=1"));  // attach to GPRS
-    if (waitResponse(360000, GF(GSM_NL "+CGATT:")) != 1) {
-      return false;
-    }
-    int status = readTextUntil('\n').toInt();
-    waitResponse();
-    if(status==1) return true;
-    else return false;
+    if (waitResponse(360000UL) == 1) return true;
+    return cellularFailure("CGATT=1");
   }
 
 
@@ -726,13 +725,13 @@ public:
     if (waitResponse() != 1) return false;
     pdpActivationResult = -1;
     sendAT(GF("+UPSDA=0,3"));
-    if (waitResponse(180000UL) != 1) return false;
+    if (waitResponse(180000UL) != 1) return cellularFailure("UPSDA activation command");
     // G450 acknowledges first, then reports completion asynchronously with +UUPSDA.
     uint32_t start = millis();
     while (pdpActivationResult < 0 && !needsRecovery() && millis() - start < 180000UL)
       waitResponse(100, NULL, NULL);
     if (pdpActivationResult < 0) { invalidateChannel(); return false; }
-    if (pdpActivationResult != 0) return false;
+    if (pdpActivationResult != 0) return cellularFailure("UUPSDA activation result");
     return isGprsConnected();
   }
 
@@ -900,6 +899,7 @@ protected:
   // Read before USOCL (or another socket command) overwrites the error context.
   // u-blox AT manual R75 section 26.8: SARA-G4 supports action AT+USOER.
   void captureSocketError(const char* phase, uint8_t mux, int response) {
+    socketErrorPhase = phase;
     socketError = -1;
     DBG("Socket failure phase=", phase, "mux=", mux, "response=", response);
     if (unsynchronized || (response != 2 && response != 3)) return;
@@ -997,29 +997,37 @@ protected:
 
   bool waitTcpEstablished(uint8_t mux, GsmClient* owner, uint32_t start, uint32_t budget) {
     connectPhase = "connect-pending";
-    int previous = -1;
+    const uint32_t pendingStart = millis();
+    auto finish = [&](const char* why) {
+      tcp.exit = why;
+      tcp.pendingMs = millis() - pendingStart;
+      return strcmp(why, "established") == 0;
+    };
     while (millis() - start < budget) {
-      if (unsynchronized || sockets[mux] != owner || owner->sock_closed) return false;
+      if (unsynchronized) return finish("at-unsynchronized");
+      if (sockets[mux] != owner) return finish("socket-invalidated");
+      if (owner->sock_closed) return finish("socket-closed");
       uint32_t remaining = connectRemaining(start, budget);
       if (!remaining) break;
       sendAT(GF("+USOCTL="), mux, ",10");
       int response = waitResponse(TinyGsmMin<uint32_t>(remaining, 1000), GF(GSM_NL "+USOCTL:"));
-      if (response != 1) { captureSocketError("connect-state", mux, response); return false; }
+      if (response != 1) { captureSocketError("connect-state", mux, response); return finish(unsynchronized ? "at-unsynchronized" : "state-query-error"); }
       int id, parameter, state;
       if (!readNumber(',', 6, id) || !readNumber(',', 10, parameter) ||
-          !readNumber('\n', 10, state)) return false;
-      if (waitResponse() != 1) return false;
-      if (id != mux || parameter != 10) { invalidateChannel(); return false; }
-      if (state != previous) { DBG("TCP connect state:", state, "mux=", mux); previous = state; }
-      if (owner->sock_closed) return false;
-      if (state == 4) return millis()-start < budget; // ESTABLISHED, not merely nonzero.
-      if (state != 2 && state != 3) return false; // Only SYN_SENT/SYN_RCVD are pending.
+          !readNumber('\n', 10, state)) return finish("invalid-state-reply");
+      if (waitResponse() != 1) return finish(unsynchronized ? "at-unsynchronized" : "state-terminal-error");
+      if (id != mux || parameter != 10) { invalidateChannel(); return finish("state-reply-mismatch"); }
+      if (tcp.first < 0) tcp.first = state;
+      tcp.last = state;
+      if (owner->sock_closed) return finish("socket-closed");
+      if (state == 4) return finish(millis()-start < budget ? "established" : "deadline"); // ESTABLISHED, not merely nonzero.
+      if (state != 2 && state != 3) return finish("terminal-state"); // Only SYN_SENT/SYN_RCVD are pending.
       if (millis()-start >= budget) break;
       delay(TinyGsmMin<uint32_t>(250, connectRemaining(start, budget)));
       yield();
     }
     DBG("TCP connect deadline expired");
-    return false;
+    return finish("deadline");
   }
 
   bool modemConnect(const char* host, uint16_t port, uint8_t* mux,
@@ -1027,6 +1035,8 @@ protected:
   {
     DBG("> modemConnect");
     socketError = -1;
+    tcp = TcpDiagnostic();
+    socketErrorPhase = "none";
     connectPhase = "start";
     usedDnsFallback = false;
     if (timeout_s <= 0 || unsynchronized) return false;
@@ -1038,7 +1048,9 @@ protected:
     const bool cacheEndpoint = !ssl && protocol == TCP && fallbackHost && host &&
                                port == fallbackPort && strcmp(host, fallbackHost) == 0 &&
                                !validIPv4(host);
-    if (!ssl && !resolveIPv4(host, resolved, timeout_ms)) {
+    bool dnsOk = ssl || resolveIPv4(host, resolved, timeout_ms);
+    tcp.afterDnsMs = connectRemaining(connectStart, timeout_ms);
+    if (!dnsOk) {
       if (!cacheEndpoint || unsynchronized || !cachedAddress[0]) return false;
       // A cached IP only helps with DNS. Check registration and PDP first.
       int active = 0;
@@ -1054,6 +1066,7 @@ protected:
       strcpy(cachedAddress, resolved.c_str());
     }
     const char* destination = ssl ? host : resolved.c_str();
+    if (validIPv4(destination)) strcpy(tcp.ip, destination);
     if (millis()-connectStart >= timeout_ms) return false;
     connectPhase = "create";
 
@@ -1180,7 +1193,9 @@ protected:
       return 0;
     }
     writeCommand(command);
-    if (waitResponse(GF("@")) != 1) {
+    int response = waitResponse(GF("@"));
+    if (response != 1) {
+      captureSocketError("USOWR-prompt", mux, response);
       DBG("< modemSend: Result not @");
       return 0;
     }
@@ -1188,7 +1203,9 @@ protected:
     delay(50);
     if (stream.write((const uint8_t*)buff, len) != len) { invalidateChannel(); return 0; }
     stream.flush();
-    if (waitResponse(GF(GSM_NL "+USOWR:")) != 1) {
+    response = waitResponse(GF(GSM_NL "+USOWR:"));
+    if (response != 1) {
+      captureSocketError("USOWR-result", mux, response);
       DBG("< modemSend: Result not +USOWR:");
       return 0;
     }
@@ -1207,7 +1224,8 @@ protected:
     GsmClient* sock = sockets[mux];
     size = TinyGsmMin(size, (size_t)sock->rx.free());
     sendAT(GF("+USORD="), mux, ',', size);
-    if (waitResponse(GF(GSM_NL "+USORD:")) != 1) return 0;
+    int response = waitResponse(GF(GSM_NL "+USORD:"));
+    if (response != 1) { captureSocketError("USORD", mux, response); return 0; }
     int replyMux, len;
     if (!readNumber(',', 6, replyMux) || !readNumber(',', size, len)) return 0;
     if (replyMux != mux || len < 0 || (size_t)len > size || !expectByte('"')) {
@@ -1357,7 +1375,10 @@ public:
 
   int readStreamByte() {
     int c = stream.read();
-    if (c >= 0) lastRxActivity = millis();
+    if (c >= 0) {
+      lastRxActivity = millis();
+      if (traceReply) recordTraceByte(c);
+    }
     return c;
   }
 
@@ -1395,12 +1416,66 @@ public:
     writeCommand(out);
   }
 
+  void recordTraceByte(int c) {
+    if (c == '\n') {
+      rxTrace[rxTraceSize] = 0;
+      if (!skipTraceLine && rxTraceSize && traceEnabled() &&
+          (rxTrace[0] == '+' || !strcmp(rxTrace,"OK") || !strcmp(rxTrace,"ERROR")))
+        traceLine("RX", rxTrace);
+      rxTraceSize = 0;
+      skipTraceLine = false;
+    } else if (c != '\r') {
+      if (c < 32 || c > 126 || rxTraceSize == sizeof(rxTrace)-1) skipTraceLine = true;
+      else rxTrace[rxTraceSize++] = c;
+    }
+  }
+
+  void traceCommand(const AtCommand& out) {
+    traceReply = false;
+    rxTraceSize = 0;
+    skipTraceLine = false;
+    if (!traceEnabled || !traceEnabled()) return;
+    // Only copy arguments and trace responses for diagnostic commands. Other
+    // commands can carry credentials, meter data, SMS or binary OTA content.
+    char name[24];
+    size_t n = 0;
+    while (n < out.length && n < sizeof(name)-1 &&
+           ((out.bytes[n] >= 'A' && out.bytes[n] <= 'Z') ||
+            (out.bytes[n] >= '0' && out.bytes[n] <= '9') || out.bytes[n] == '+')) {
+      name[n] = out.bytes[n]; ++n;
+    }
+    name[n] = 0;
+    const char* const safe[] = {"AT","AT+CREG","AT+CGREG","AT+CGATT","AT+CSQ","AT+COPS",
+      "AT+UPSND","AT+UPSDA","AT+CEER","AT+CMEE","AT+UDNSRN","AT+USOCR","AT+USOCO",
+      "AT+USOCTL","AT+USOER","AT+USOCL"};
+    for (const char* allowed : safe) {
+      if (!strcmp(name,allowed) && out.length >= 2 && out.length-2 < sizeof(rxTrace)) {
+        memcpy(rxTrace,out.bytes,out.length-2);
+        rxTrace[out.length-2] = 0;
+        traceLine("TX",rxTrace);
+        traceReply = true;
+        return;
+      }
+    }
+    if ((!strcmp(name,"AT+USOWR") || !strcmp(name,"AT+USORD")) &&
+        out.length >= 2 && out.length-2 < sizeof(rxTrace)) {
+      // These command lines carry socket ID and byte count. The subsequent
+      // raw UART write/read carries the payload and remains outside the trace.
+      memcpy(rxTrace,out.bytes,out.length-2);
+      rxTrace[out.length-2] = 0;
+      traceLine("TX",rxTrace);
+    } else {
+      traceLine("TX opcode",name);
+    }
+  }
+
   void writeCommand(const AtCommand& out) {
     if (unsynchronized) return;
     if (out.overflow || commandPending) { invalidateChannel(); return; }
     commandPending = true;
     if (stream.write(out.bytes, out.length) != out.length) { invalidateChannel(); return; }
     stream.flush();
+    traceCommand(out);
     TINY_GSM_YIELD();
   }
 
@@ -1517,7 +1592,11 @@ public:
         } else if (r3 && data.endsWith(r3)) {
           index = 3;
           if (r3 == GFP(GSM_CME_ERROR)) {
-            streamSkipUntil('\n');  // Read out the error
+            String detail = readTextUntil('\n');
+            detail.trim();
+            snprintf(lastCme, sizeof(lastCme), "%s", detail.c_str());
+            cmeAt = millis();
+            if (!traceReply && traceEnabled && traceEnabled()) traceLine("CME ERROR", detail.c_str());
           }
           goto finish;
         } else if (r4 && data.endsWith(r4)) {
@@ -1620,9 +1699,23 @@ finish:
   }
 
 public:
+  struct TcpDiagnostic {
+    const char* exit = "not-polled";
+    int8_t first = -1, last = -1;
+    uint32_t pendingMs = 0, afterDnsMs = 0;
+    char ip[16] = {};
+  };
+  const TcpDiagnostic& tcpDiagnostic() const { return tcp; }
+  const char* lastSocketErrorPhase() const { return socketErrorPhase; }
+  void setChatTrace(bool (*enabled)(), void (*sink)(const char*, const char*)) {
+    traceEnabled = sink ? enabled : NULL;
+    traceLine = sink;
+  }
   bool lastConnectUsedDnsFallback() const { return usedDnsFallback; }
   int lastSocketError() const { return socketError; }
   const char* lastConnectPhase() const { return connectPhase; }
+  const char* lastCmeError() const { return lastCme; }
+  uint32_t lastCmeMillis() const { return cmeAt; }
   Stream&       stream;
 
 protected:
@@ -1631,6 +1724,16 @@ protected:
   const uint16_t fallbackPort;
   char cachedAddress[16] = {};
   const char* connectPhase = "idle";
+  char lastCme[64] = {};
+  uint32_t cmeAt = 0;
+  TcpDiagnostic tcp;
+  const char* socketErrorPhase = "none";
+  bool (*traceEnabled)() = NULL;
+  void (*traceLine)(const char*, const char*) = NULL;
+  bool traceReply = false;
+  char rxTrace[128];
+  size_t rxTraceSize = 0;
+  bool skipTraceLine = false;
   int socketError = -1;
   int pdpActivationResult = -1;
   bool unsynchronized = false;
