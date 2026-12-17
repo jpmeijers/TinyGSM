@@ -132,6 +132,32 @@ public:
     return at->modemSend(buf, size, mux);
   }
   
+  uint8_t socketId() const { return mux; }
+
+  // Each h0 attempt uses a fresh socket and writes at most 1024 bytes.
+  // Reserve enough for the command guard, prefix, fields and terminal response.
+  int reportSocketValue(uint8_t parameter, uint32_t started, uint32_t budget) {
+    if (parameter != 2 && parameter != 11 && parameter != 10) return -1;
+    auto canQuery = [&]() {
+      return at && mux < TINY_GSM_MUX_COUNT && at->sockets[mux] == this &&
+             protocol == TCP && !sock_closed && !at->unsynchronized &&
+             !sock_available && !rx.size() && at->connectRemaining(started, budget) >= 8000;
+    };
+    if (!canQuery() || !at->prepareCommand() || !canQuery()) return -1;
+    AtCommand command;
+    at->appendCommand(command, "AT+USOCTL=", mux, ',', parameter, GSM_NL);
+    at->writeCommand(command);
+    if (at->waitResponse(1000, GF(GSM_NL "+USOCTL:")) != 1) return -1;
+    int id, param, value;
+    if (!at->readNumber(',', 6, id) || !at->readNumber(',', 11, param) ||
+        !at->readNumber('\n', 65535, value) || at->waitResponse() != 1) return -1;
+    if (id != mux || param != parameter) {
+      at->invalidateChannel();
+      return -1;
+    }
+    return at->sockets[mux] == this && !sock_closed ? value : -1;
+  }
+
   virtual size_t write(uint8_t c) {
     return write(&c, 1);
   }
